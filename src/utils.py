@@ -1,13 +1,34 @@
-# ------------------------------------------------------------------------
-# Copyright 2020-2022, Harald Lieder, mailto:harald.lieder@outlook.com
-# License: GNU AFFERO GPL 3.0, https://www.gnu.org/licenses/agpl-3.0.html
-#
-# Part of "PyMuPDF", a Python binding for "MuPDF" (http://mupdf.com), a
-# lightweight PDF, XPS, and E-book viewer, renderer and toolkit which is
-# maintained and developed by Artifex Software, Inc. https://artifex.com.
-# ------------------------------------------------------------------------
+"""
+Copyright (C) 2023 Artifex Software, Inc.
+
+This file is part of PyMuPDF.
+
+PyMuPDF is free software: you can redistribute it and/or modify it under the
+terms of the GNU Affero General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option)
+any later version.
+
+PyMuPDF is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+details.
+
+You should have received a copy of the GNU Affero General Public License
+along with MuPDF. If not, see <https://www.gnu.org/licenses/agpl-3.0.en.html>
+
+Alternative licensing terms are available from the licensor.
+For commercial licensing, see <https://www.artifex.com/> or contact
+Artifex Software, Inc., 39 Mesa Street, Suite 108A, San Francisco,
+CA 94129, USA, for further information.
+"""
+
 import typing
 import weakref
+import io
+import statistics
+import collections
+import bisect
+from typing import List, Dict, Set
 
 try:
     from . import pymupdf
@@ -167,105 +188,204 @@ def get_sorted_text(
         page: pymupdf.Page
         clip: (rect-like) only consider text inside
         flags: (int) text extraction flags
-        textpage: pymupdf.TextPage
-        tolerance: (float) consider words to be on the same line if their top
-            or bottom coordinates do not differ more than this.
-
-    Notes:
-        If a TextPage is provided, all text is checked for being inside clip
-        with at least 50% of its bbox.
-        This allows to use some "global" TextPage in conjunction with sub-
-        selecting words in parts of the defined TextPage rectangle.
+        textpage: deprecated and ignored here
+        tolerance: (float) consider words to be on the same line if their
+            bottom coordinates do not differ more than this.
+        clip: (rect-like) only consider text inside
 
     Returns:
         A text string in reading sequence. Left indentation of each line,
-        inter-line and inter-word distances strive to reflect the layout.
+        inter-line and inter-word distances strive to reflect the visual
+        appearance.
     """
 
-    def line_text(clip, line):
-        """Create the string of one text line.
+    textout = io.BytesIO()
 
-        We are trying to simulate some horizontal layout here, too.
+    def find_line_index(values: List[int], value: int) -> int:
+        """Find the right row coordinate.
 
         Args:
-            clip: (pymupdf.Rect) the area from which all text is being read.
-            line: (list) word tuples (rect, text) contained in the line
+            values: (list) y-coordinates of rows.
+            value: (int) lookup for this value (y-origin of char).
         Returns:
-            Text in this line. Generated from words in 'line'. Distance from
-            predecessor is translated to multiple spaces, thus simulating
-            text indentations and large horizontal distances.
+            y-ccordinate of appropriate line for value.
         """
-        line.sort(key=lambda w: w[0].x0)
-        ltext = ""  # text in the line
-        x1 = clip.x0  # end coordinate of ltext
-        lrect = pymupdf.EMPTY_RECT()  # bbox of this line
-        for r, t in line:
-            lrect |= r  # update line bbox
-            # convert distance to previous word to multiple spaces
-            dist = max(
-                int(round((r.x0 - x1) / r.width * len(t))) if r.width else 0,
-                0 if (x1 == clip.x0 or r.x0 <= x1) else 1,
-            )  # number of space characters
+        i = bisect.bisect_right(values, value)
+        if i:
+            return values[i - 1]
+        raise RuntimeError(f"Line for {value:g} not found in {values}")
 
-            ltext += " " * dist + t  # append word string
-            x1 = r.x1  # update new end position
-        return ltext
+    def curate_rows(rows: Set[int], tolerance) -> List:
+        """Select significantly different row coordinates."""
+        rows = sorted(rows)
+        nrows = [rows[0]]
+        for y in rows[1:]:
+            if y >= nrows[-1] + tolerance:  # only keep significant differences
+                nrows.append(y)
+        return nrows  # curated list of line bottom coordinates
 
-    # Extract words in correct sequence first.
-    words = [
-        (pymupdf.Rect(w[:4]), w[4])
-        for w in get_text_words(
-            page,
-            clip=clip,
-            flags=flags,
-            textpage=textpage,
-            sort=True,
-            tolerance=tolerance,
-        )
-    ]
+    def process_blocks(blocks: List[Dict], page: pymupdf.Page):
+        """Extract characters and row information from text blocks.
 
-    if not words:  # no text present
+        Args:
+            blocks: (list) "rawdict" text blocks from the page.
+            page: (pymupdf.Page) the page object.
+        Returns:
+            chars: (list) all characters on the page.
+            rows: (set) y-coordinates of rows.
+            left: (float) leftmost coordinate used on the page.
+            right: (float) rightmost coordinate used on the page.
+            rowheight: (float) maximum row height encountered.
+        """
+        rows = set()
+        page_width = page.rect.width
+        page_height = page.rect.height
+        rowheight = page_height
+        left = page_width
+        right = 0
+        chars = []
+        for block in blocks:
+            if block["type"] != 0:  # skip non-text blocks
+                continue
+            for line in block["lines"]:
+                if abs(line["dir"][1]) > 1e-3:
+                    # ignore non-horizontal text
+                    continue
+                rtl = 1 if line["dir"][0] >= 0 else -1  # mark as right to left
+                x0, y0, x1, y1 = line["bbox"]
+                # upd row height
+                rowheight = max(rowheight, abs(y1 - y0))
+                for span in line["spans"]:
+                    if span["size"] <= tolerance:
+                        # ignore small text
+                        continue
+                    for c in span["chars"]:
+                        x0, _, x1, _ = c["bbox"]
+                        cwidth = abs(x1 - x0)  # character width
+                        oy = int(round(y1))
+                        rows.add(oy)
+                        if not c["c"].isspace():  # adjust left / right limits
+                            left = min(left, x0)
+                            right = max(right, x1)
+                        cdict = {
+                            "ch": c["c"],
+                            "x": x0 if rtl > 0 else x1,
+                            "y": oy,
+                            "w": cwidth,
+                            "rtl": rtl,
+                        }
+                        chars.append(cdict)  # all chars on page
+        return chars, rows, left, right, rowheight
+
+    def make_textline(left, slot, minslot, lchars):
+        """Produce the text of one output line.
+
+        Args:
+            left: (float) left most coordinate used on page
+            slot: (float) avg width of one character in any font in use.
+            minslot: (float) min width for the characters in this line.
+            lchars: (dict) characters of this line.
+        Returns:
+            text: (str) text string for this line
+        """
+        text = ""  # we output this
+        old_char = ""
+        old_x1 = 0  # end coordinate of last char
+        old_ox = 0  # x-origin of last char
+        if minslot <= pymupdf.EPSILON:
+            raise RuntimeError(f"program error: minslot too small = {minslot:g}")
+
+        for c in lchars:  # loop over characters
+            char, ox, _, cwidth = c["ch"], c["x"], c["y"], c["w"]
+            ox = ox - left  # its (relative) start coordinate
+            x1 = ox + cwidth  # ending coordinate
+
+            # eliminate overprint effect
+            if old_char == char and ox - old_ox <= cwidth * 0.2:
+                continue
+
+            # omit spaces overlapping previous char
+            if char == " " and (old_x1 - ox) / cwidth > 0.8:
+                continue
+
+            old_char = char
+            # close enough to previous?
+            if ox < old_x1 + minslot:  # assume char adjacent to previous
+                text += char  # append to output
+                old_x1 = x1  # new end coord
+                old_ox = ox  # new origin.x
+                continue
+
+            # else next char starts after some gap:
+            # fill in right number of spaces, so char is positioned
+            # in the right slot of the line
+            if char == " ":  # rest relevant for non-space only
+                continue
+            delta = int(ox / slot) - len(text)
+            if ox > old_x1 and delta > 1:
+                text += " " * delta
+            # now append char
+            text += char
+            old_x1 = x1  # new end coordinate
+            old_ox = ox  # new origin
+        return text.rstrip()
+
+    # extract page text by single characters ("rawdict")
+    blocks = page.get_text("rawdict", flags=flags, clip=clip)["blocks"]
+    chars, rows, left, right, rowheight = process_blocks(blocks, page)
+
+    if not chars:
         return ""
-    totalbox = pymupdf.EMPTY_RECT()  # area covering all text
-    for wr, text in words:
-        totalbox |= wr
+    # compute list of line coordinates - ignoring small (tolerance) differences
+    rows = curate_rows(rows, tolerance)
 
-    lines = []  # list of reconstituted lines
-    line = [words[0]]  # current line
-    lrect = words[0][0]  # the line's rectangle
+    # Sort all chars by x-coordinates, so every line will receive char info,
+    # from left to right (or rtl if rotation = 180 degrees)
+    chars.sort(key=lambda c: c["x"] * c["rtl"])
 
-    # walk through the words
-    for wr, text in words[1:]:  # start with second word
-        w0r, _ = line[-1]  # read previous word in current line
+    # populate the lines with char info
+    lines = collections.defaultdict(list)  # key: y coordinate, value: chars
+    for c in chars:
+        y = find_line_index(rows, c["y"])  # y-coord of the right line
+        lines[y].append(c)  # append this char
 
-        # if this word matches top or bottom of the line, append it
-        if abs(lrect.y0 - wr.y0) <= tolerance or abs(lrect.y1 - wr.y1) <= tolerance:
-            line.append((wr, text))
-            lrect |= wr
-        else:
-            # output current line and re-initialize
-            ltext = line_text(totalbox, line)
-            lines.append((lrect, ltext))
-            line = [(wr, text)]
-            lrect = wr
+    # ensure line coordinates are ascending
+    keys = list(lines.keys())
+    keys.sort()
 
-    # also append unfinished last line
-    ltext = line_text(totalbox, line)
-    lines.append((lrect, ltext))
+    # -------------------------------------------------------------------------
+    # Compute "char resolution" for the page: the char width corresponding to
+    # 1 text char position on output - call it 'slot'.
+    # For each line, compute median of its char widths. The minimum across all
+    # lines is 'slot'.
+    # The minimum char width of each line is used to determine if spaces must
+    # be inserted in between two characters.
+    # -------------------------------------------------------------------------
+    slot = right - left
+    minslots = {}
+    for y in keys:
+        lchars = lines[y]
+        ccount = len(lchars)
+        if ccount < 2:
+            minslots[y] = 1
+            continue
+        widths = sorted([c["w"] for c in lchars])
+        this_slot = statistics.median(widths)  # take median value
+        if this_slot < slot:
+            slot = this_slot
+        minslots[y] = widths[0]
 
-    # sort all lines vertically
-    lines.sort(key=lambda l: (l[0].y1))
-
-    text = lines[0][1]  # text of first line
-    y1 = lines[0][0].y1  # its bottom coordinate
-    for lrect, ltext in lines[1:]:
-        distance = min(int(round((lrect.y0 - y1) / lrect.height)), 5)
-        breaks = "\n" * (distance + 1)
-        text += breaks + ltext
-        y1 = lrect.y1
-
-    # return text in clip
-    return text
+    # compute line advance in text output
+    rowheight = rowheight * (rows[-1] - rows[0]) / (rowheight * len(rows)) * 1.2
+    rowpos = rows[0]  # first line positioned here
+    for y in keys:  # walk through the lines
+        while rowpos < y:  # honor distance between lines
+            textout.write(b"\n")
+            rowpos += rowheight
+        text = make_textline(left, slot, minslots[y], lines[y])
+        textout.write((text + "\n").encode("utf8", errors="surrogatepass"))
+        rowpos = y + rowheight
+    return textout.getvalue().decode("utf8", errors="surrogatepass")
 
 
 def get_textbox(
